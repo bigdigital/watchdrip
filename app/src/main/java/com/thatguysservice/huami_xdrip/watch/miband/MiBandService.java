@@ -109,6 +109,7 @@ import org.jetbrains.annotations.NotNull;
 import java.util.ArrayList;
 import java.util.Calendar;
 import java.util.Date;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
@@ -146,6 +147,7 @@ public class MiBandService extends BaseBluetoothSequencer {
         huntCharacterstics.add(Const.UUID_CHAR_HEART_RATE_MEASUREMENT);
     }
 
+    private static final long BACKFILL_MAX_AGE = Constants.MINUTE_IN_MS * 15;
     private final PoorMansConcurrentLinkedDeque<QueueMessage> messageQueue = new PoorMansConcurrentLinkedDeque<>();
     public boolean useV2ChunkedProtocol = false;
     public Boolean isNeedToRestoreNightMode = false;
@@ -405,6 +407,9 @@ public class MiBandService extends BaseBluetoothSequencer {
                                     messageQueue.addFirst(new QueueMessage(function, intent.getExtras()));
                                     handleDeviceCommand();
                                 } else {
+                                    if (function.equals(CMD_UPDATE_BG) || function.equals(CMD_UPDATE_BG_FORCE)) {
+                                        function = dropQueuedBgUpdates(function);
+                                    }
                                     messageQueue.add(new QueueMessage(function, intent.getExtras()));
                                     if (readyToProcessCommand(function)) {
                                         handleDeviceCommand();
@@ -472,6 +477,9 @@ public class MiBandService extends BaseBluetoothSequencer {
                 resendCachedBgToWatches();
                 return false;
             case CMD_UPDATE_BG:
+                if (isBackfilledReading(bundle)) {
+                    return false;
+                }
                 updateWebServer();
                 updateLatestBgData(bundle, false);
                 if (isNightMode) {
@@ -1802,6 +1810,43 @@ public class MiBandService extends BaseBluetoothSequencer {
                     .queue();
             remaining -= copybytes;
         }
+    }
+
+    // only the newest one matters,
+    // older or out of order readings would take minutes or hours to go through the watches
+    private boolean isBackfilledReading(Bundle bundle) {
+        final long timeStamp = bundle == null ? -1 : bundle.getLong("bg.timeStamp", -1);
+        if (timeStamp <= 0) {
+            return false;
+        }
+        if (bgDataLatest != null && timeStamp < bgDataLatest.getTimeStamp()) {
+            UserError.Log.d(TAG, "Skip reading older than the latest one");
+            return true;
+        }
+        if (Helper.msSince(timeStamp) > BACKFILL_MAX_AGE) {
+            UserError.Log.d(TAG, "Skip old reading: " + Helper.dateTimeText(timeStamp));
+            return true;
+        }
+        return false;
+    }
+
+    // A newer reading replaces the ones still waiting for the band. A forced update stays forced
+    private String dropQueuedBgUpdates(String function) {
+        boolean force = function.equals(CMD_UPDATE_BG_FORCE);
+        int dropped = 0;
+        final Iterator<QueueMessage> it = messageQueue.iterator();
+        while (it.hasNext()) {
+            final String queued = it.next().functionName;
+            if (queued.equals(CMD_UPDATE_BG) || queued.equals(CMD_UPDATE_BG_FORCE)) {
+                force |= queued.equals(CMD_UPDATE_BG_FORCE);
+                it.remove();
+                dropped++;
+            }
+        }
+        if (dropped > 0) {
+            UserError.Log.d(TAG, "Replaced " + dropped + " queued bg update with the newest one");
+        }
+        return force ? CMD_UPDATE_BG_FORCE : function;
     }
 
     private void updateLatestBgData(Bundle bundle, boolean forceXiaomiService) {
