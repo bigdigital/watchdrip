@@ -48,6 +48,7 @@ import android.bluetooth.BluetoothGattService;
 import android.content.Context;
 import android.content.Intent;
 import android.media.AudioManager;
+import android.telephony.TelephonyManager;
 import android.media.MediaPlayer;
 import android.os.Build;
 import android.os.Bundle;
@@ -132,7 +133,7 @@ public class MiBandService extends BaseBluetoothSequencer {
     private static final long BG_UPDATE_NO_DATA_INTERVAL = 30 * Constants.MINUTE_IN_MS; //minutes
     private static final long BG_WEB_SERVER_NO_DATA_INTERVAL = 12 * Constants.MINUTE_IN_MS; //minutes
     private static final long CONNECTION_TIMEOUT = 5 * Constants.MINUTE_IN_MS; //minutes
-    private static final long RESTORE_NIGHT_MODE_DELAY = (Constants.SECOND_IN_MS * 7);
+    private static final long RESTORE_NIGHT_MODE_DELAY = (Constants.SECOND_IN_MS * 11);
     private static final int QUEUE_EXPIRED_TIME = 30; //second
     private static final int QUEUE_DELAY = 0; //ms
     private static final int CALL_ALERT_DELAY = (int) (Constants.SECOND_IN_MS * 10);
@@ -404,6 +405,11 @@ public class MiBandService extends BaseBluetoothSequencer {
                                 if (function.equals(CMD_LOCAL_AFTER_MISSING_ALARM) || function.equals(CMD_CANCEL_ALERT)) {
                                     messageQueue.addFirst(new QueueMessage(function, intent.getExtras()));
                                     handleDeviceCommand();
+                                } else if (function.equals(CMD_UPDATE_BG) || function.equals(CMD_UPDATE_BG_FORCE)) {
+                                    messageQueue.addFirst(new QueueMessage(function, intent.getExtras()));
+                                    if (readyToProcessCommand(function)) {
+                                        handleDeviceCommand();
+                                    }
                                 } else {
                                     messageQueue.add(new QueueMessage(function, intent.getExtras()));
                                     if (readyToProcessCommand(function)) {
@@ -539,14 +545,77 @@ public class MiBandService extends BaseBluetoothSequencer {
         }
     }
 
+    private QueueMessage pollNextQueueMessage() {
+        if (messageQueue.isEmpty()) {
+            return null;
+        }
+        QueueMessage bgUpdateMsg = null;
+        for (QueueMessage msg : messageQueue) {
+            if (!msg.isExpired() && (CMD_UPDATE_BG.equals(msg.functionName) || CMD_UPDATE_BG_FORCE.equals(msg.functionName))) {
+                bgUpdateMsg = msg;
+                break;
+            }
+        }
+        if (bgUpdateMsg != null) {
+            messageQueue.remove(bgUpdateMsg);
+            return bgUpdateMsg;
+        }
+
+        QueueMessage item;
+        do {
+            item = messageQueue.poll();
+        } while (item != null && item.isExpired() && !messageQueue.isEmpty());
+
+        return (item != null && !item.isExpired()) ? item : null;
+    }
+
+    @SuppressWarnings("deprecation")
+    private boolean isPhoneCallActive() {
+        Context context = HuamiXdrip.getAppContext();
+        try {
+            TelephonyManager tm = (TelephonyManager) context.getSystemService(Context.TELEPHONY_SERVICE);
+            if (tm != null) {
+                int callState = tm.getCallState();
+                if (callState == TelephonyManager.CALL_STATE_OFFHOOK || callState == TelephonyManager.CALL_STATE_RINGING) {
+                    UserError.Log.d(TAG, "isPhoneCallActive: active call detected via TelephonyManager (callState=" + callState + ")");
+                    return true;
+                }
+            }
+        } catch (Exception e) {
+            UserError.Log.e(TAG, "isPhoneCallActive TelephonyManager error: " + e.getMessage());
+        }
+        try {
+            AudioManager am = (AudioManager) context.getSystemService(Context.AUDIO_SERVICE);
+            if (am != null) {
+                int mode = am.getMode();
+                if (mode == AudioManager.MODE_IN_CALL || mode == AudioManager.MODE_IN_COMMUNICATION || mode == AudioManager.MODE_RINGTONE) {
+                    UserError.Log.d(TAG, "isPhoneCallActive: active call detected via AudioManager (mode=" + mode + ")");
+                    return true;
+                }
+            }
+        } catch (Exception e) {
+            UserError.Log.e(TAG, "isPhoneCallActive AudioManager error: " + e.getMessage());
+        }
+        return false;
+    }
+
+    private void disableWatchBacklight() {
+        UserError.Log.d(TAG, "Disabling watch backlight before watchface upload");
+        isNeedToRestoreNightMode = true;
+        DisplayControllMessage dispControl = new DisplayControllMessage();
+        Calendar sheduledCalendar = Calendar.getInstance();
+        sheduledCalendar.set(Calendar.HOUR_OF_DAY, 0);
+        sheduledCalendar.set(Calendar.MINUTE, 0);
+        Date sheduledDate = sheduledCalendar.getTime();
+        writeToConfiguration(dispControl.setNightModeCmd(DisplayControllMessage.NightMode.Sheduled, sheduledDate, sheduledDate));
+    }
+
     private boolean handleDeviceCommand() {
         if (messageQueue.isEmpty()) {
             return false;
         }
-        do {
-            queueItem = messageQueue.poll();
-        } while (queueItem.isExpired() && !messageQueue.isEmpty());
-        if (queueItem.isExpired()) return false;
+        queueItem = pollNextQueueMessage();
+        if (queueItem == null || queueItem.isExpired()) return false;
         UserError.Log.d(TAG, "handleDeviceCommand func: " + queueItem.functionName);
         ((MiBandState) mState).resetSequence();
         resetWatchdog();
@@ -567,6 +636,11 @@ public class MiBandService extends BaseBluetoothSequencer {
                     if (!MiBandEntry.areAlertsEnabled()) break;
                 } else {
                     if (!MiBandEntry.areOtherAlertsEnabled()) break;
+                }
+
+                if (isPhoneCallActive()) {
+                    UserError.Log.d(TAG, "Active phone call detected on smartphone; suppressing call alarm to watch.");
+                    break;
                 }
 
                 ((MiBandState) mState).setAlarmSequence();
@@ -989,6 +1063,12 @@ public class MiBandService extends BaseBluetoothSequencer {
         }
         switch (messageType != null ? messageType : "null") {
             case MIBAND_NOTIFY_TYPE_CALL:
+                if (isPhoneCallActive()) {
+                    UserError.Log.d(TAG, "Active phone call detected on smartphone; suppressing call alert to watch.");
+                    setWaitingCallResponse(false);
+                    changeNextState();
+                    return;
+                }
                 setWaitingCallResponse(true);
                 new QueueMe()
                         .setBytes(alertMessage.getAlertMessageOld(message, AlertMessage.AlertCategory.Call))
@@ -1007,6 +1087,12 @@ public class MiBandService extends BaseBluetoothSequencer {
                 }
                 break;
             case MIBAND_NOTIFY_TYPE_ALARM:
+                if (isPhoneCallActive()) {
+                    UserError.Log.d(TAG, "Active phone call detected on smartphone; suppressing glucose call alarm to watch.");
+                    setWaitingCallResponse(false);
+                    changeNextState();
+                    return;
+                }
                 setWaitingCallResponse(true);
                 new QueueMe()
                         .setBytes(alertMessage.getAlertMessageOld(message, AlertMessage.AlertCategory.Call))
@@ -1226,6 +1312,7 @@ public class MiBandService extends BaseBluetoothSequencer {
         UserError.Log.d(TAG, "FirmwareOperations type: " + firmware.getClass().getSimpleName());
         UserError.Log.d(TAG, "SequenceState type: " + sequenceState.getClass().getSimpleName());
 
+        disableWatchBacklight();
         UserError.Log.d(TAG, "Begin uploading Watchface, length: " + firmware.getSize());
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -1271,18 +1358,11 @@ public class MiBandService extends BaseBluetoothSequencer {
 
     @SuppressLint("CheckResult")
     private void setNightMode() {
-        UserError.Log.d(TAG, "Restore night mode");
-        Date start = null, end = null;
-        DisplayControllMessage.NightMode nightMode = DisplayControllMessage.NightMode.Off;
-        if (MiBandEntry.isNightModeEnabled()) {
-            nightMode = DisplayControllMessage.NightMode.Sheduled;
-            start = MiBandEntry.getNightModeStart();
-            end = MiBandEntry.getNightModeEnd();
-        }
+        UserError.Log.d(TAG, "Restoring watch backlight (night mode off)");
         DisplayControllMessage dispControl = new DisplayControllMessage();
         isNeedToRestoreNightMode = false;
 
-        writeToConfiguration(dispControl.setNightModeCmd(nightMode, start, end));
+        writeToConfiguration(dispControl.setNightModeCmd(DisplayControllMessage.NightMode.Off, null, null));
     }
 
     private void handleHeartrate(byte[] value) {
